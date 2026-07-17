@@ -583,6 +583,48 @@ def export_masked_mimic(
         dt=control_dt,
     )
 
+    control_type = getattr(
+        getattr(env_config, "action_config", None), "_target_", "BUILT_IN_PD"
+    ).rsplit(".", 1)[-1]
+
+    # Full deployment contract fields, matching export_bm_tracker_onnx.py's schema
+    # so that a MuJoCo/real-robot runtime driver can bootstrap from the YAML alone
+    # (mjcf path, body indices, physics timing, and the ONNX-name -> semantic-key map).
+    yaml_content["_runtime"] = {
+        "onnx_in_names": actual_in_names,
+        "onnx_out_names": actual_out_names,
+        "onnx_name_to_in_key": onnx_name_to_key,
+        "passthrough_keys": passthrough_keys,
+        "obs_context_keys": sorted(obs_in_model_keys),
+    }
+    yaml_content["robot"] = {
+        "mjcf_path": robot_config.asset.asset_file_name,
+        "num_bodies": num_bodies,
+        "num_dofs": num_dofs,
+        "anchor_body_name": anchor_body_name,
+        "anchor_body_index": robot_config.anchor_body_index,
+        "root_body_name": body_names[0],
+        "root_body_index": 0,
+        "body_names": body_names,
+        "joint_names": joint_names,
+    }
+    yaml_content["control"] = {
+        "stiffness": stiffness_vals,
+        "damping": damping_vals,
+        "effort_limits": effort_limits,
+        "pd_target_max_accel": pd_target_max_accel,
+        "action_ema_alpha": 1.0,
+    }
+    yaml_content["timing"] = {
+        "control_dt": control_dt,
+        "physics_dt": physics_dt,
+        "decimation": decimation,
+    }
+    yaml_content["metadata"] = {
+        "checkpoint": str(checkpoint_path.resolve()),
+        "control_type": control_type,
+    }
+
     # Annotate with masked-mimic specific metadata
     yaml_content["masked_mimic"] = {
         "num_future_steps": num_masked_future_steps,
@@ -595,14 +637,6 @@ def export_masked_mimic(
         ),
         "vae_latent_dim": agent_config.model.vae.vae_latent_dim,
     }
-    yaml_content["checkpoint"] = str(checkpoint_path.resolve())
-    yaml_content["control_type"] = getattr(
-        getattr(env_config, "action_config", None), "_target_", "BUILT_IN_PD"
-    ).rsplit(".", 1)[-1]
-    if effort_limits is not None:
-        yaml_content["effort_limits"] = effort_limits
-    if pd_target_max_accel is not None:
-        yaml_content["pd_target_max_accel"] = pd_target_max_accel
 
     import yaml
 
