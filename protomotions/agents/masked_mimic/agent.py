@@ -161,18 +161,30 @@ class MaskedMimic(BaseAgent):
                 dummy_obs = self.add_agent_info_to_obs(dummy_obs)
                 # Build expert obs tensordict (strips "expert_" prefix from keys)
                 dummy_obs_td = self.obs_dict_to_tensordict(dummy_obs)
-                dummy_expert_obs_td = self._build_expert_obs_td(dummy_obs_td, expert_model.in_keys)
-                _ = expert_model(dummy_expert_obs_td)
+                dummy_expert_obs_td = self._build_expert_obs_td(dummy_obs_td, expert_model._actor.in_keys)
+                _ = expert_model._actor(dummy_expert_obs_td)
 
-            self.expert_model = self.fabric.setup(expert_model)
+            # Expert model is frozen and eval-only (no gradients, no cross-rank sync needed),
+            # so it's intentionally not wrapped via fabric.setup()/DDP: only the actor branch
+            # is materialized above, and DDP requires every submodule to be initialized.
+            self.expert_model = expert_model
 
-            # loading should be done after fabric.setup to ensure the model is on the correct fabric.device
+            # loading should be done after moving to fabric.device to ensure the model is on the correct device
             pre_trained_expert = torch.load(
                 str(checkpoint_path),
                 map_location=self.fabric.device,
                 weights_only=False,
             )
-            self.expert_model.load_state_dict(pre_trained_expert["model"])
+            # strict=False: only the actor branch is materialized (see above), so the
+            # critic/discriminator/disc_critic weights and their RunningMeanStd buffers
+            # (never registered since those branches never ran a forward pass) are
+            # legitimately absent from this module and can be ignored.
+            load_result = self.expert_model.load_state_dict(
+                pre_trained_expert["model"], strict=False
+            )
+            assert not load_result.missing_keys, (
+                f"Expert actor is missing checkpoint keys: {load_result.missing_keys}"
+            )
             for param in self.expert_model.parameters():
                 param.requires_grad = False
             self.expert_model.eval()
@@ -299,8 +311,8 @@ class MaskedMimic(BaseAgent):
 
         # Run expert model to get target action
         # Build expert obs tensordict by stripping "expert_" prefix from keys
-        expert_obs_td = self._build_expert_obs_td(obs_td, self.expert_model.in_keys)
-        expert_output_td = self.expert_model(expert_obs_td)
+        expert_obs_td = self._build_expert_obs_td(obs_td, self.expert_model._actor.in_keys)
+        expert_output_td = self.expert_model._actor(expert_obs_td)
         if "mean_action" in expert_output_td:
             expert_action = expert_output_td[
                 "mean_action"
