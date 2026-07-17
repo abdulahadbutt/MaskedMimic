@@ -16,7 +16,7 @@
 import hashlib
 import os
 from pathlib import Path
-from typing import Optional
+from typing import List, Optional
 import torch
 import typer
 import numpy as np
@@ -32,7 +32,11 @@ from protomotions.components.pose_lib import (
 )
 from protomotions.robot_configs.factory import robot_config
 from contact_detection import compute_contact_labels_from_pos_and_vel
-from motion_filter import passes_exclude_motion_filter
+from motion_filter import (
+    DEFAULT_EXCLUDE_NAME_KEYWORDS,
+    passes_exclude_motion_filter,
+    passes_name_filter,
+)
 
 app = typer.Typer(pretty_exceptions_enable=False)
 
@@ -215,6 +219,19 @@ def main(
     force_remake: bool = False,
     ignore_first_n_frames: int = 0,
     apply_motion_filter: bool = typer.Option(False, help="Apply motion quality filter"),
+    apply_name_filter: bool = typer.Option(
+        False, help="Exclude motions by activity keyword found in their filename/path"
+    ),
+    exclude_keywords: Optional[List[str]] = typer.Option(
+        None,
+        help="Keywords to exclude by name (case-insensitive substring match). "
+        "Defaults to DEFAULT_EXCLUDE_NAME_KEYWORDS in motion_filter.py if unset.",
+    ),
+    include_keywords_file: Optional[Path] = typer.Option(
+        None,
+        help="Optional file of newline-separated allow-list keywords. If set, "
+        "a motion must match one of these (and none of exclude_keywords) to pass.",
+    ),
     min_height_threshold: float = typer.Option(
         -0.05, help="Minimum height threshold for motion filter"
     ),
@@ -316,9 +333,31 @@ def main(
     csv_files.sort()
     print(f"Found {len(csv_files)} CSV files total (num_rank={num_rank}, slurm_rank={slurm_rank}).")
 
+    name_filter_exclude_keywords = exclude_keywords or DEFAULT_EXCLUDE_NAME_KEYWORDS
+    name_filter_include_keywords = None
+    if include_keywords_file is not None:
+        with open(include_keywords_file) as f:
+            name_filter_include_keywords = f.read().splitlines()
+    if apply_name_filter:
+        print(
+            f"Name filter enabled: excluding by {len(name_filter_exclude_keywords)} keywords"
+            + (
+                f", allow-listing by {len(name_filter_include_keywords)} keywords"
+                if name_filter_include_keywords is not None
+                else ""
+            )
+        )
+
+    num_name_filtered = 0
     for csv_file_path in tqdm(csv_files, desc="Processing motions"):
         motion_file = Path(csv_file_path)
         rel_path = motion_file.relative_to(input_dir)
+
+        if apply_name_filter and not passes_name_filter(
+            str(rel_path), name_filter_exclude_keywords, name_filter_include_keywords
+        ):
+            num_name_filtered += 1
+            continue
 
         # Deterministic file-level splitting via SHA-256 hash
         file_hash = int(hashlib.sha256(str(rel_path).encode("utf-8")).hexdigest(), 16)
@@ -464,6 +503,9 @@ def main(
 
             traceback.print_exc()
             continue
+
+    if apply_name_filter:
+        print(f"Name filter excluded {num_name_filtered}/{len(csv_files)} CSV files")
 
 
 if __name__ == "__main__":

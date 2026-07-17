@@ -13,7 +13,91 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 #
+from typing import List, Optional
+
 from protomotions.simulator.base_simulator.simulator_state import RobotState
+
+# Activities that are typically undesirable for locomotion/whole-body-control
+# training (climbing, sitting, prop interactions, falls, etc). Mirrors the
+# keyword list historically used to filter GR00T-WholeBodyControl bones data
+# (gear_sonic/data_process/filter_and_copy_bones_data.py) so both pipelines
+# exclude the same set of activities from the same raw Bones-SEED source.
+DEFAULT_EXCLUDE_NAME_KEYWORDS = [
+    "bed",
+    "bike",
+    "chair",
+    "climb",
+    "com_up_50cm",
+    "sitting",
+    "step_on",
+    "seat",
+    "table",
+    "_sit_",
+    "sit_",
+    "ladder",
+    "crutch",
+    "_bed_",
+    "_ride_",
+    "scooter",
+    "stepdown",
+    "acrobatics_",
+    "box_HSPU",
+    "cartwheel",
+    "50cm_box_",
+    "on_box",
+    "fall_from",
+    "handstand_ff_",
+    "on_1m",
+    "form_box",
+    "off_1m",
+    "230m",
+    "jump_over_obstacle_",
+    "lift_crate_come_up_",
+    "jump_to_shoulder_roll",
+    "kozak_dance",
+    "stair",
+    "handstand",
+    "box_jump",
+    "monkey_jump",
+    "safety_roll",
+    "box_dips",
+    "walking_on_edge",
+    "push_obstacle",
+]
+
+
+def passes_name_filter(
+    name: str,
+    exclude_keywords: List[str],
+    include_keywords: Optional[List[str]] = None,
+) -> bool:
+    """
+    Filter function to exclude motions by activity keywords found in their name.
+
+    A motion is excluded if its name contains any of ``exclude_keywords``, or
+    (when ``include_keywords`` is given) if it contains none of them - i.e.
+    ``include_keywords`` acts as an allow-list that overrides the exclude list.
+
+    Args:
+        name: Motion identifier to check, e.g. a relative file path such as
+            "230123/some_motion.csv".
+        exclude_keywords: Keywords whose presence (case-insensitive) excludes
+            the motion.
+        include_keywords: If provided, motions must contain at least one of
+            these keywords to pass, regardless of exclude_keywords.
+
+    Returns:
+        bool: True if the motion passes (should be kept), False if it should
+        be excluded.
+    """
+    name_lower = name.lower()
+    excluded_by_keyword = any(kw.lower() in name_lower for kw in exclude_keywords)
+
+    if include_keywords is None:
+        return not excluded_by_keyword
+
+    included_by_keyword = any(kw.lower() in name_lower for kw in include_keywords)
+    return not excluded_by_keyword and included_by_keyword
 
 
 def passes_exclude_motion_filter(
