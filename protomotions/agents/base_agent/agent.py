@@ -37,6 +37,47 @@ import torch.distributed as dist
 from abc import abstractmethod
 import logging
 import torch.nn as nn
+import os
+import gc
+import psutil
+from collections import Counter
+
+_debug_prev_type_counts = None
+
+
+def _debug_memory_growth(epoch, rank):
+    """TEMPORARY diagnostic: print per-epoch RSS and live-object growth. Gated by PM_MEMDEBUG env var."""
+    global _debug_prev_type_counts
+    rss_gb = psutil.Process(os.getpid()).memory_info().rss / (1024**3)
+
+    tensor_count = 0
+    tensor_bytes = 0.0
+    symbolic_tensor_count = 0
+    type_counts = Counter()
+    for obj in gc.get_objects():
+        type_counts[type(obj).__name__] += 1
+        if torch.is_tensor(obj):
+            tensor_count += 1
+            try:
+                tensor_bytes += float(obj.element_size() * obj.nelement())
+            except Exception:
+                symbolic_tensor_count += 1
+
+    print(f"\n[MEMDEBUG] rank={rank} epoch={epoch} rss={rss_gb:.2f}GB "
+          f"live_tensors={tensor_count} symbolic_tensors={symbolic_tensor_count} "
+          f"tensor_bytes={tensor_bytes / (1024**3):.2f}GB", flush=True)
+
+    if rank == 0 and _debug_prev_type_counts is not None:
+        diffs = Counter()
+        for k, v in type_counts.items():
+            diffs[k] = v - _debug_prev_type_counts.get(k, 0)
+        top = sorted(diffs.items(), key=lambda kv: -kv[1])[:15]
+        print("[MEMDEBUG] top growing types since last epoch:", flush=True)
+        for name, delta in top:
+            if delta > 0:
+                print(f"  {name}: +{delta} (now {type_counts[name]})", flush=True)
+    if rank == 0:
+        _debug_prev_type_counts = type_counts
 
 import time
 import math
@@ -400,6 +441,9 @@ class BaseAgent:
         Note:
             This is the main entry point for training. Call setup() before fit().
         """
+        print(f"[MEMDEBUG] fit() start: rank={self.fabric.global_rank} "
+              f"PM_MEMDEBUG={os.environ.get('PM_MEMDEBUG')!r} pid={os.getpid()}", flush=True)
+
         # Setup experience buffer
         self.experience_buffer = ExperienceBuffer(
             self.num_envs, self.num_steps, device=self.device
@@ -502,6 +546,11 @@ class BaseAgent:
 
                 self.normalize_rewards_in_buffer()
 
+            if os.environ.get("PM_MEMDEBUG"):
+                rss_gb = psutil.Process(os.getpid()).memory_info().rss / (1024**3)
+                print(f"[MEMDEBUG] rank={self.fabric.global_rank} epoch={self.current_epoch} "
+                      f"POST-COLLECT (pre-train) rss={rss_gb:.2f}GB", flush=True)
+
             # Skip policy update right after eval to avoid training spikes (hacky fix)
             if self._skip_next_policy_update:
                 training_log_dict = {"skipped_policy_update": 1.0}
@@ -559,6 +608,8 @@ class BaseAgent:
                 self._skip_next_policy_update = True
 
             self.post_epoch_logging(training_log_dict)
+            if os.environ.get("PM_MEMDEBUG"):
+                _debug_memory_growth(self.current_epoch, self.fabric.global_rank)
             if self.config.max_episode_length_manager is not None:
                 max_episode_length = (
                     self.config.max_episode_length_manager.current_max_episode_length(

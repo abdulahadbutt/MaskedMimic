@@ -14,7 +14,7 @@ python protomotions/train_agent.py \
     --motion-file output_8gpu/chunk_slurmrank.pt \
     --expert-model-path data/pretrained_models/motion_tracker/g1-bones-deploy/last.ckpt \
     --ngpu 8 \
-    --num-envs 8192 \
+    --num-envs 1024 \
     --batch-size 16384 \
     --training-max-steps 10000000000000 \
     --use-wandb
