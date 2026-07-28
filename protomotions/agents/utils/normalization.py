@@ -90,6 +90,16 @@ class RunningMeanStd(nn.Module):
         self.device = device
         self._initialized = False
 
+        # Local accumulation buffer for batches recorded between sync_distributed() calls.
+        # record_moments() only combines locally; the cross-rank all_gather/broadcast is
+        # deferred to sync_distributed(), called periodically (e.g. once per epoch) instead
+        # of on every call. Each all_gather/broadcast call allocates native NCCL staging
+        # memory that isn't reclaimed promptly, so calling it every rollout step / minibatch
+        # (as opposed to once per epoch) causes steady, unbounded host memory growth.
+        self._pending_mean = None
+        self._pending_var = None
+        self._pending_count = 0
+
         # If shape is provided, initialize buffers immediately
         if shape is not None:
             self._create_buffers(shape, device)
@@ -191,13 +201,48 @@ class RunningMeanStd(nn.Module):
 
     @torch.no_grad()
     def record_moments(self, arr: torch.tensor) -> None:
-        """Record moments from a batch of data during rollout collection."""
+        """Record moments from a batch of data during rollout collection or training.
+
+        This only combines the batch into a local (per-rank) pending accumulator - no
+        cross-rank communication happens here. Call sync_distributed() periodically to
+        combine the pending stats across ranks and update mean/var/count.
+        """
         # Lazy initialization if needed
         self._lazy_init(arr)
 
         batch_mean = torch.mean(arr, dim=0)
         batch_var = torch.var(arr, dim=0, unbiased=False)
         batch_count = arr.shape[0]
+
+        if self._pending_count == 0:
+            self._pending_mean = batch_mean
+            self._pending_var = batch_var
+            self._pending_count = batch_count
+        else:
+            self._pending_mean, self._pending_var, self._pending_count = combine_moments(
+                [self._pending_mean, batch_mean],
+                [self._pending_var, batch_var],
+                [self._pending_count, batch_count],
+            )
+
+    @torch.no_grad()
+    def sync_distributed(self) -> None:
+        """Combine locally-accumulated pending stats across ranks and update mean/var/count.
+
+        Call this periodically (e.g. once per epoch) rather than after every record_moments()
+        call - each all_gather/broadcast here allocates native NCCL staging memory that isn't
+        reclaimed promptly, so calling it at high frequency (every step/minibatch) causes
+        steady, unbounded host memory growth. Batching updates into one call per epoch cuts
+        the number of collective calls by 1-2 orders of magnitude.
+        """
+        if self._pending_count == 0:
+            return
+
+        batch_mean, batch_var, batch_count = (
+            self._pending_mean,
+            self._pending_var,
+            self._pending_count,
+        )
 
         if self.fabric.world_size > 1:
             all_means = self.fabric.all_gather(batch_mean)
@@ -220,6 +265,78 @@ class RunningMeanStd(nn.Module):
         self.mean.copy_(updated_mean)
         self.var.copy_(updated_var)
         self.count.fill_(updated_count.item())
+
+        self._pending_mean = None
+        self._pending_var = None
+        self._pending_count = 0
+
+    # -----------------------------------------------------------------
+    # Batched multi-instance sync helpers (used by BaseAgent.sync_running_stats()).
+    #
+    # sync_distributed() above does one all_gather + one broadcast per instance. When a
+    # model has several RunningMeanStd instances (one per observation stream), doing this
+    # per-instance still adds up to many NCCL collective calls per epoch, each leaking a
+    # small amount of native staging memory. These helpers let the caller pack every
+    # instance's pending stats into ONE flat tensor and do a single all_gather/broadcast
+    # for the whole model, cutting the call count from O(num_instances) to O(1) per epoch.
+    # -----------------------------------------------------------------
+
+    def pending_flat(self) -> Optional[Tensor]:
+        """Flatten this instance's pending (mean, var, count) into one float64 vector."""
+        if self._pending_count == 0:
+            return None
+        return torch.cat(
+            [
+                self._pending_mean.double().reshape(-1),
+                self._pending_var.double().reshape(-1),
+                torch.tensor(
+                    [float(self._pending_count)],
+                    dtype=torch.float64,
+                    device=self._pending_mean.device,
+                ),
+            ]
+        )
+
+    def apply_gathered_flat(self, per_rank_flats: List[Tensor]) -> None:
+        """Combine this instance's pending stats gathered from every rank, update mean/var/count."""
+        numel = self.mean.numel()
+        means = [f[:numel].view(self.shape) for f in per_rank_flats]
+        variances = [f[numel : 2 * numel].view(self.shape) for f in per_rank_flats]
+        counts = [f[2 * numel].round().long() for f in per_rank_flats]
+        batch_mean, batch_var, batch_count = combine_moments(means, variances, counts)
+        self.update_from_moments(batch_mean, batch_var, batch_count)
+
+    def apply_local_pending(self) -> None:
+        """Update mean/var/count directly from local pending stats (single-process case)."""
+        self.update_from_moments(
+            self._pending_mean, self._pending_var, self._pending_count
+        )
+
+    def clear_pending(self) -> None:
+        self._pending_mean = None
+        self._pending_var = None
+        self._pending_count = 0
+
+    def committed_flat(self) -> Tensor:
+        """Flatten current committed (mean, var, count) into one float64 vector for broadcast."""
+        return torch.cat(
+            [
+                self.mean.double().reshape(-1),
+                self.var.double().reshape(-1),
+                torch.tensor(
+                    [float(self.count.item())],
+                    dtype=torch.float64,
+                    device=self.mean.device,
+                ),
+            ]
+        )
+
+    def apply_broadcast_flat(self, flat: Tensor) -> None:
+        """Unpack a broadcasted committed-stats vector back into mean/var/count."""
+        numel = self.mean.numel()
+        self.mean.copy_(flat[:numel].view(self.shape))
+        self.var.copy_(flat[numel : 2 * numel].view(self.shape))
+        self.count.fill_(int(flat[2 * numel].round().item()))
 
 
 def combine_moments(means: List[Tensor], vars: List[Tensor], counts: List[Tensor]):

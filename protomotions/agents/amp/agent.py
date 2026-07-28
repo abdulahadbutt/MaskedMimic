@@ -630,7 +630,7 @@ class AMP(PPO):
     def terminate_early(self):
         self._should_stop = True
 
-    def post_epoch_logging(self, training_log_dict):
+    def post_epoch_logging(self, training_log_dict, aggregate_across_ranks: bool = True):
         training_log_dict["rewards/amp_rewards"] = (
             self.experience_buffer.amp_rewards.mean()
         )
@@ -639,4 +639,4 @@ class AMP(PPO):
                 self.experience_buffer.unnormalized_amp_rewards.mean().item()
             )
 
-        super().post_epoch_logging(training_log_dict)
+        super().post_epoch_logging(training_log_dict, aggregate_across_ranks=aggregate_across_ranks)

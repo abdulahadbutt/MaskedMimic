@@ -127,43 +127,59 @@ def handle_model_grad_clipping(config, fabric, model, optimizer, model_name):
     return clip_dict
 
 
-def aggregate_scalar_metrics(log_dict: Dict, fabric: Fabric) -> Dict:
+def aggregate_scalar_metrics(
+    log_dict: Dict, fabric: Fabric, force_local: bool = False
+) -> Dict:
     """
     Aggregate scalar metrics across all devices using all_gather and mean reduction.
 
     All ranks compute the same averaged metrics. Then fabric.log_dict() only uploads
     from rank 0 (via Lightning's rank_zero_only pattern), so wandb logs the average
     across all ranks rather than just rank 0's local metrics.
+
+    All numeric keys are stacked into a single tensor and aggregated with ONE
+    all_gather call, rather than one call per key - log_dict routinely has dozens of
+    keys (episode stats, timing, every loss term, every env/* extra), and each NCCL
+    collective call allocates native staging memory that isn't reclaimed promptly, so
+    calling it once per key here caused steady per-epoch host memory growth.
+
+    Args:
+        force_local: Skip the all_gather entirely and log rank 0's own local values
+            unaggregated. Used by BaseAgent to throttle how often this NCCL call fires
+            (see distributed_sync_every_n_epochs) - logged values are less accurate on
+            skipped epochs (only rank 0's experience, not the true cross-rank average)
+            but no collective call is made.
     """
     aggregated_dict = {}
+    numeric_keys = []
+    numeric_values = []
 
     for key, value in log_dict.items():
         if isinstance(value, (int, float)):
-            # Convert to tensor for aggregation
-            value_tensor = torch.tensor(
-                value, device=fabric.device, dtype=torch.float32
-            )
+            numeric_keys.append(key)
+            numeric_values.append(float(value))
         elif isinstance(value, torch.Tensor):
-            # Ensure it's a scalar tensor
-            if value.numel() == 1:
-                value_tensor = value.float().to(fabric.device)
-            else:
-                # For non-scalar tensors, take the mean and treat as scalar
-                value_tensor = value.mean().float().to(fabric.device)
+            # Ensure it's a scalar (non-scalar tensors are reduced to their mean first)
+            numeric_keys.append(key)
+            numeric_values.append(
+                value.float().mean().item() if value.numel() > 1 else value.float().item()
+            )
         else:
-            # For non-numeric values, keep as is (no aggregation needed)
+            # Non-numeric values pass through unaggregated
             aggregated_dict[key] = value
-            continue
 
-        if fabric.world_size > 1:
-            # Gather values from all devices
-            all_values = fabric.all_gather(value_tensor)
-            # Take mean across all devices
-            aggregated_value = all_values.mean().item()
+    if numeric_keys:
+        values_tensor = torch.tensor(
+            numeric_values, device=fabric.device, dtype=torch.float32
+        )
+        if fabric.world_size > 1 and not force_local:
+            all_values = fabric.all_gather(values_tensor)  # [world_size, len(numeric_keys)]
+            aggregated_values = all_values.mean(dim=0)
         else:
-            aggregated_value = value_tensor.item()
+            aggregated_values = values_tensor
 
-        aggregated_dict[key] = aggregated_value
+        for key, agg_value in zip(numeric_keys, aggregated_values):
+            aggregated_dict[key] = agg_value.item()
 
     return aggregated_dict
 

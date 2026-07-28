@@ -588,7 +588,7 @@ class ASE(AMP):
     # -----------------------------
     # Termination and Logging
     # -----------------------------
-    def post_epoch_logging(self, training_log_dict: Dict):
+    def post_epoch_logging(self, training_log_dict: Dict, aggregate_across_ranks: bool = True):
         """Performs post epoch logging, including Mutual Information reward logging.
 
         Args:
@@ -602,4 +602,4 @@ class ASE(AMP):
                 self.experience_buffer.unnormalized_mi_rewards
             )
 
-        super().post_epoch_logging(training_log_dict)
+        super().post_epoch_logging(training_log_dict, aggregate_across_ranks=aggregate_across_ranks)

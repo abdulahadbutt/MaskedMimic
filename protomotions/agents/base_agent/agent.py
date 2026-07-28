@@ -43,12 +43,16 @@ import psutil
 from collections import Counter
 
 _debug_prev_type_counts = None
+_debug_call_counts = Counter()
 
 
 def _debug_memory_growth(epoch, rank):
     """TEMPORARY diagnostic: print per-epoch RSS and live-object growth. Gated by PM_MEMDEBUG env var."""
     global _debug_prev_type_counts
     rss_gb = psutil.Process(os.getpid()).memory_info().rss / (1024**3)
+
+    print(f"[MEMDEBUG] rank={rank} epoch={epoch} collective_calls_this_epoch={dict(_debug_call_counts)}", flush=True)
+    _debug_call_counts.clear()
 
     tensor_count = 0
     tensor_bytes = 0.0
@@ -210,6 +214,71 @@ class BaseAgent:
     @property
     def should_stop(self):
         return self.fabric.broadcast(self._should_stop)
+
+    def sync_running_stats(self):
+        """Sync all RunningMeanStd (observation + reward) statistics across ranks.
+
+        Called once per epoch rather than after every record_moments() call - see
+        RunningMeanStd.record_moments() for why high-frequency syncing causes unbounded
+        native memory growth.
+
+        Covers both RunningMeanStd submodules of self.model (observation normalizers)
+        and any RunningMeanStd/RewardRunningMeanStd instances held directly as agent
+        attributes (e.g. running_reward_norm, and subclass-specific ones like AMP's
+        running_amp_reward_norm or ASE's running_mi_enc_norm).
+
+        All instances are combined into a single all_gather + single broadcast call
+        (instead of one pair of calls per instance) - each NCCL collective call leaks a
+        small amount of native staging memory, so with several normalizer instances in a
+        model, per-instance syncing still adds up to a non-trivial per-epoch leak even
+        at once-per-epoch frequency.
+        """
+        instances = []
+        for attr in vars(self).values():
+            if isinstance(attr, RunningMeanStd):
+                instances.append(attr)
+
+        def _collect(module):
+            if isinstance(module, RunningMeanStd):
+                instances.append(module)
+
+        self.model.apply(_collect)
+
+        pending = [(m, m.pending_flat()) for m in instances]
+        pending = [(m, flat) for m, flat in pending if flat is not None]
+        if not pending:
+            return
+
+        lengths = [flat.numel() for _, flat in pending]
+
+        if self.fabric.world_size > 1:
+            local_vec = torch.cat([flat for _, flat in pending])
+            gathered = self.fabric.all_gather(local_vec)  # [world_size, total_len]
+
+            if self.fabric.global_rank == 0:
+                offset = 0
+                for (m, _), length in zip(pending, lengths):
+                    per_rank_flats = [
+                        gathered[r, offset : offset + length]
+                        for r in range(gathered.shape[0])
+                    ]
+                    m.apply_gathered_flat(per_rank_flats)
+                    offset += length
+        else:
+            for m, _ in pending:
+                m.apply_local_pending()
+
+        for m, _ in pending:
+            m.clear_pending()
+
+        if self.fabric.world_size > 1:
+            # Every rank must supply a same-shaped tensor; only rank 0's content is used.
+            committed_vec = torch.cat([m.committed_flat() for m, _ in pending])
+            broadcasted = self.fabric.broadcast(committed_vec, src=0)
+            offset = 0
+            for (m, _), length in zip(pending, lengths):
+                m.apply_broadcast_flat(broadcasted[offset : offset + length])
+                offset += length
 
     def setup(self):
         self.fabric.call("on_model_init_start")
@@ -444,6 +513,27 @@ class BaseAgent:
         print(f"[MEMDEBUG] fit() start: rank={self.fabric.global_rank} "
               f"PM_MEMDEBUG={os.environ.get('PM_MEMDEBUG')!r} pid={os.getpid()}", flush=True)
 
+        if os.environ.get("PM_MEMDEBUG"):
+            _orig_all_gather = self.fabric.all_gather
+            _orig_broadcast = self.fabric.broadcast
+            _orig_all_gather_object = dist.all_gather_object
+
+            def _counted_all_gather(*a, **kw):
+                _debug_call_counts["all_gather"] += 1
+                return _orig_all_gather(*a, **kw)
+
+            def _counted_broadcast(*a, **kw):
+                _debug_call_counts["broadcast"] += 1
+                return _orig_broadcast(*a, **kw)
+
+            def _counted_all_gather_object(*a, **kw):
+                _debug_call_counts["all_gather_object"] += 1
+                return _orig_all_gather_object(*a, **kw)
+
+            self.fabric.all_gather = _counted_all_gather
+            self.fabric.broadcast = _counted_broadcast
+            dist.all_gather_object = _counted_all_gather_object
+
         # Setup experience buffer
         self.experience_buffer = ExperienceBuffer(
             self.num_envs, self.num_steps, device=self.device
@@ -562,6 +652,19 @@ class BaseAgent:
             else:
                 training_log_dict = self.optimize_model()
 
+            # Distributed housekeeping (normalizer sync, metric aggregation, stop-signal
+            # check) is throttled to once every distributed_sync_every_n_epochs epochs -
+            # each does NCCL collective calls that leak native host memory per call on
+            # multi-GPU setups without NVLink/RDMA (see config field docstring).
+            do_distributed_sync = (
+                (self.current_epoch + 1) % self.config.distributed_sync_every_n_epochs == 0
+            )
+
+            # Combine this epoch's locally-accumulated normalizer stats across ranks and
+            # update mean/var/count. See RunningMeanStd.sync_distributed().
+            if do_distributed_sync:
+                self.sync_running_stats()
+
             training_log_dict["epoch"] = self.current_epoch
             self.current_epoch += 1
             self.fabric.call("after_train", self)
@@ -607,7 +710,7 @@ class BaseAgent:
                 # Skip next policy update to avoid training spikes after eval (hacky fix)
                 self._skip_next_policy_update = True
 
-            self.post_epoch_logging(training_log_dict)
+            self.post_epoch_logging(training_log_dict, aggregate_across_ranks=do_distributed_sync)
             if os.environ.get("PM_MEMDEBUG"):
                 _debug_memory_growth(self.current_epoch, self.fabric.global_rank)
             if self.config.max_episode_length_manager is not None:
@@ -619,7 +722,9 @@ class BaseAgent:
                 self.env.max_episode_length = max_episode_length
             self.env.on_epoch_end(self.current_epoch)
 
-            if self.should_stop:
+            # should_stop does its own broadcast - only check on sync epochs (short-circuit
+            # means the broadcast itself is skipped, not just its result, on other epochs).
+            if do_distributed_sync and self.should_stop:
                 self.fabric.call("on_training_stop", self)
                 self.save(checkpoint_name="last.ckpt")
                 return
@@ -807,7 +912,15 @@ class BaseAgent:
         # Perform a single optimization step and return the log dictionary
         pass
 
-    def post_epoch_logging(self, training_log_dict: Dict):
+    def post_epoch_logging(self, training_log_dict: Dict, aggregate_across_ranks: bool = True):
+        """Log this epoch's metrics.
+
+        Args:
+            training_log_dict: Metrics collected during this epoch's optimization.
+            aggregate_across_ranks: If False, skip the cross-rank all_gather and log
+                rank 0's own local values unaggregated instead - used to throttle how
+                often this NCCL collective call fires (see distributed_sync_every_n_epochs).
+        """
         end_time = time.time()
 
         # Get mean episode statistics and clear meters
@@ -840,7 +953,9 @@ class BaseAgent:
 
         # Aggregate metrics across all devices before logging
         # This ensures wandb reports representative metrics from all ranks, not just rank 0
-        aggregated_log_dict = aggregate_scalar_metrics(log_dict, self.fabric)
+        aggregated_log_dict = aggregate_scalar_metrics(
+            log_dict, self.fabric, force_local=not aggregate_across_ranks
+        )
 
         # wandb logger does this: assert rank_zero_only.rank == 0
         # Pass current_epoch so TensorBoard knows the X-axis value

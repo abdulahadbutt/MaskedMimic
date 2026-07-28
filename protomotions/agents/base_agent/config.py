@@ -123,6 +123,24 @@ class BaseAgentConfig:
         default=10, metadata={"help": "Save last.ckpt every K epochs."}
     )  # Save/overwrite last.ckpt every K epochs
 
+    # Distributed housekeeping frequency (multi-GPU only)
+    distributed_sync_every_n_epochs: int = field(
+        default=1,
+        metadata={
+            "help": (
+                "How often (in epochs) to sync running-stat normalizers across ranks, "
+                "aggregate logged metrics across ranks, and check the distributed stop "
+                "signal. Each of these does NCCL collective calls (all_gather/broadcast) "
+                "that leak a small amount of native host memory per call on multi-GPU "
+                "setups without NVLink/RDMA (plain socket transport) - see "
+                "RunningMeanStd.record_moments() and aggregate_scalar_metrics(). Increasing "
+                "this trades off staler normalizer stats, coarser per-rank-averaged "
+                "logging, and a slower response to stop signals, for a proportionally "
+                "slower host memory leak rate on long multi-GPU runs. min=1"
+            )
+        },
+    )
+
     # Episode length management
     max_episode_length_manager: Optional[MaxEpisodeLengthManagerConfig] = field(
         default=None, metadata={"help": "Episode length curriculum."}
