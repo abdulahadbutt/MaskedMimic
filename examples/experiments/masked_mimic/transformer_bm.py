@@ -574,7 +574,6 @@ def agent_config(
                 out_keys=["actor_trunk_out"],
                 num_out=robot_config.number_of_actions,
                 layers=[MLPLayerConfig(units=1024, activation="relu") for _ in range(3)],
-                output_activation="tanh",
             ),
         ],
     )

@@ -67,6 +67,18 @@ class MimicEvaluatorConfig(EvaluatorConfig):
         default=3,
         metadata={"help": "Save pred_motion_lib every M evals. None = disabled.", "min": 1}
     )
+    keep_last_n_predicted_motion_libs: Optional[int] = field(
+        default=2,
+        metadata={
+            "help": (
+                "Number of predicted_motion_lib_epoch_*.pt files to retain on disk; "
+                "older ones are deleted after each save. Each file can be several GB, "
+                "so leaving this unbounded (None) will eventually fill the disk. "
+                "None = keep all (not recommended for long runs)."
+            ),
+            "min": 1,
+        }
+    )
     motion_weights_rules: MotionWeightsRulesConfig = field(
         default_factory=MotionWeightsRulesConfig,
         metadata={"help": "Rules for updating motion sampling weights."}

@@ -10,7 +10,9 @@
 #
 # Usage:
 #   nohup bash scripts/train_watchdog.sh [path-to-train-script] > /tmp/train_watchdog.log 2>&1 &
-#   RESTART_DELAY=120 nohup bash scripts/train_watchdog.sh > /tmp/train_watchdog.log 2>&1 &
+#   RESTART_DELAY=120 nohup bash scripts/train_watchdog.sh > results/logs/train_watchdog.log 2>&1 &
+#   nohup bash scripts/train_watchdog.sh > results/logs/train_watchdog.log 2>&1 &
+# 
 #   tail -f /tmp/train_watchdog.log
 #
 # Tunables (env vars):

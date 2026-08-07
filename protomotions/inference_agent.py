@@ -280,6 +280,13 @@ def main():
         accelerator=accelerator,
         devices=1,
         num_nodes=1,
+        # FabricConfig defaults to DDPStrategy even for a single device/process, which
+        # then requires every module (including ones intentionally left uninitialized,
+        # e.g. MaskedMimic's encoder when its privileged-only inputs aren't computed at
+        # inference) to be fully materialized before wrapping. DDP has no benefit here
+        # anyway (no multi-process gradient sync with 1 device), so use "auto" instead,
+        # which resolves to a plain single-device strategy with no such requirement.
+        strategy="auto",
         loggers=[],  # No loggers needed for inference
         callbacks=[],  # No callbacks needed for inference
     )

@@ -15,6 +15,7 @@
 #
 import torch
 import numpy as np
+from pathlib import Path
 from typing import Dict, Optional, Tuple, Any
 from torch import Tensor
 import math
@@ -436,3 +437,23 @@ class MimicEvaluator(BaseEvaluator):
         output_path = output_dir / f"predicted_motion_lib_epoch_{epoch}.pt"
         torch.save(save_data, output_path)
         print(f"Predicted MotionLib saved to {output_path}")
+
+        self._prune_old_predicted_motion_libs(output_dir)
+
+    def _prune_old_predicted_motion_libs(self, output_dir: Path) -> None:
+        """Delete old predicted_motion_lib_epoch_*.pt files, keeping only the most recent N.
+
+        These files can be several GB each; without pruning they accumulate
+        unbounded over a long training run and can fill the disk.
+        """
+        keep_last_n = self.config.keep_last_n_predicted_motion_libs
+        if keep_last_n is None:
+            return
+
+        existing = sorted(
+            output_dir.glob("predicted_motion_lib_epoch_*.pt"),
+            key=lambda p: p.stat().st_mtime,
+        )
+        for stale_path in existing[:-keep_last_n]:
+            stale_path.unlink(missing_ok=True)
+            print(f"Pruned old predicted MotionLib: {stale_path}")
